@@ -1,6 +1,6 @@
 #include <stdint.h>
 
-#include "arch/i386/port.h"
+#include "arch/x86/port.h"
 #include "common/serial.h"
 
 #define COM1_BASE_PORT 0x3F8
@@ -68,4 +68,25 @@ void serialLogChar(char c) {
     // Wait until the Transmitter Holding Register (THR) is empty (THRE bit in LSR).
     while (!((inb(COM1_BASE_PORT + 5)) & 0x20));
     outb(COM1_BASE_PORT, c); // Write the character to the Data Register (COM1_BASE_PORT).
+}
+
+void serialLogNumber(size_t number) {
+    char buffer[20]; // Enough for 64-bit decimal (max 20 digits)
+    int i = 0;
+
+    if (number == 0) {
+        serialLogChar('0');
+        return;
+    }
+
+    // Convert number to string in reverse order
+    while (number > 0) {
+        buffer[i++] = '0' + (number % 10);
+        number /= 10;
+    }
+
+    // Print digits in correct order
+    for (int j = i - 1; j >= 0; j--) {
+        serialLogChar(buffer[j]);
+    }
 }

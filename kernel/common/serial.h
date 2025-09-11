@@ -1,6 +1,7 @@
 #ifndef SERIAL_H
 #define SERIAL_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 void initSerial(uint16_t baudDivisor);
@@ -12,5 +13,7 @@ void serialLogz(const volatile char *string);
 void serialLogn(const volatile char *string, uint16_t length);
 
 void serialLogChar(char c);
+
+void serialLogNumber(size_t number);
 
 #endif
