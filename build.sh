@@ -49,23 +49,23 @@ fi
 
 case "$arch" in
     x64|x86_64|ia_32e|ia32e|amd|amd64|intel64) arch="x64" ;;
-    x86|i386|i686|ia_32|ia32|intel|intel32|amd32) arch="i386" ;;
-    arm32|aarch32|armv7*|armv8-r) arch="aarch32" ;;
-    arm64|aarch64|armv8*|armv9*) arch="aarch64" ;;
+    x86|i386|i686|ia_32|ia32|intel|intel32|amd32) arch="x86" ;;
+    arm32|aarch32|armv7*|armv8-r) arch="arm32" ;;
+    arm64|aarch64|armv8*|armv9*) arch="arm64" ;;
     arm)
-        if [ "$cpuBits" == "64" ]; then arch="aarch64"
-        else arch="aarch32"; fi
+        if [ "$cpuBits" == "64" ]; then arch="arm64"
+        else arch="arm32"; fi
         ;;
 esac
 
 case "$arch" in
     x64)
-        archTarget="elf_x86_64"
-        archCanonical="x86-64"
-        archClangTarget="x86_64"
+        archTarget="elf_x86_64"                 # Used in LDFLAGS
+        archCanonical="x86-64"                  # Used in CFLAGS
+        archClangTarget="x86_64"                # Used in CFLAGS, suffixed with unknown-none-elf
         ARCH_FLAGS="$X86_FLAGS"
         ;;
-    i386|aarch32|aarch64)
+    x86|arm32|arm64)
         echo "Unsupported architecture '$originalArch'"
         exit 1
         ;;

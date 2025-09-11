@@ -17,7 +17,7 @@ struct InterruptFrame {
     uint64_t rsp, rflags, cs, rip;
 } __attribute__((packed));
 
-#elif defined(BUILD_I386)
+#elif defined(BUILD_X86)
 
 struct InterruptFrame {
     // General-purpose registers pushed by our ISR stub
@@ -32,7 +32,7 @@ struct InterruptFrame {
 
 #else
 
-#error "Failed to build: Unkown architecture. Only x86 and x64 are currently supported."
+#error "Failed to build: Unknown architecture. Only x86 and x64 are currently supported."
 
 #endif
 

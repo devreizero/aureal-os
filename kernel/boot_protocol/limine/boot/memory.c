@@ -5,8 +5,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define KERNEL_BASE 0xFFFFFFFF80000000
-
 extern char _kernel_end;
 
 void initMemory() {
