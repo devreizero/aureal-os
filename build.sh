@@ -1,380 +1,376 @@
-#/bin/bash
+set -eu
 
-set -e
+declare -a POBJS=()
 
-entry="${1:-"kernel"}"
-arch="${2:-"x64"}"; arch="${arch,,}"; arch="${arch//-/_}"
-protocol="${3:-"limine"}"; protocol="${protocol,,}"; protocol="${protocol//-/_}"
+XENTRY=''
+XTARGET='host'
+XBOOT='limine'
+XOUTPUT=''
+XMAXJOB=$(nproc)
 
-originalArch="${2:-"x64"}"
-originalProtocol="${3:-"limine"}"
+declare -a CFLAGS
 
-buildDir="${buildDir:="build"}"
-binDir="${binDir:="bin"}"
-tmpDir="${tmpDir:="tmp"}"
-
-outputFile="${outputFile:="aureal"}"
-outputFileFormat="${protocol}-${arch}_${outputFile}"
-outputPath="$buildDir/$outputFileFormat"
-
-declare -a objFiles
-declare -a tmpFiles
-declare -a taskPids
-declare -a cFiles
-
-# ===================================================================================================================
-# Verifying entrypoint
-
-if [ ! -e "$entry" ]; then
-    echo "Error: Root directory '$entry' does not exist." >&2
-    exit 1
-elif [ ! -d "$entry" ]; then
-    echo "Error: '$entry' is not a directory." >&2
-    exit 1
-fi
-
-# ===================================================================================================================
-# Validating architectures
-
-ARCH_FLAGS=""
-USER_FLAGS="${USER_FLAGS:=""}"
-X86_FLAGS="-mno-80387 -mno-mmx -mno-sse -mno-sse2"
-ARM_FLAGS="-mfpu=none -mfloat-abi=soft"
-
-if [ "$(uname -m | grep '64')" != "" ]; then
-    cpuBits="64"
-else
-    cpuBits="32"
-fi
-
-case "$arch" in
-    x64|x86_64|ia_32e|ia32e|amd|amd64|intel64) arch="x64" ;;
-    x86|i386|i686|ia_32|ia32|intel|intel32|amd32) arch="x86" ;;
-    arm32|aarch32|armv7*|armv8-r) arch="arm32" ;;
-    arm64|aarch64|armv8*|armv9*) arch="arm64" ;;
-    arm)
-        if [ "$cpuBits" == "64" ]; then arch="arm64"
-        else arch="arm32"; fi
-        ;;
-esac
-
-case "$arch" in
-    x64)
-        archTarget="elf_x86_64"                 # Used in LDFLAGS
-        archCanonical="x86-64"                  # Used in CFLAGS
-        archClangTarget="x86_64"                # Used in CFLAGS, suffixed with unknown-none-elf
-        ARCH_FLAGS="$X86_FLAGS"
-        ;;
-    x86|arm32|arm64)
-        echo "Unsupported architecture '$originalArch'"
-        exit 1
-        ;;
-    *)
-        echo "Unknown architecture '$originalArch'"
-        exit 1
-        ;;
-esac
-
-# ===================================================================================================================
-# Validating boot protocol
-
-case "$protocol" in
-    limine|limine64|limine_bios|limine_uefi)
-        protocol="limine"
-
-        if [[ -z "$LIMINE" ]]; then
-            if command -v "limine" >/dev/null 2>&1; then
-                LIMINE="limine"
-            else
-                echo "Using limine protocol but found no 'limine' command. Please get one from limine's repository."
-                exit 1
-            fi
-        fi
-
-        isoRoot="${isoRoot:="iso_root"}"
-        declare -A LIMINE_FILES_HINT=(
-            ["$isoRoot/EFI/BOOT/BOOTX64.EFI"]="UEFI x86_64 bootloader, comes with Limine"
-            ["$isoRoot/EFI/BOOT/BOOTIA32.EFI"]="UEFI i386 bootloader, comes with Limine"
-            ["$isoRoot/boot/limine/limine-bios-cd.bin"]="BIOS boot image, shipped with Limine"
-            ["$isoRoot/boot/limine/limine-uefi-cd.bin"]="UEFI boot image, shipped with Limine"
-        )
-
-        for f in "${!LIMINE_FILES_HINT[@]}"; do
-            if [[ ! -f "$f" ]]; then
-                echo "Error: Missing required file: $f" >&2
-                echo "Hint : ${LIMINE_FILES_HINT[$f]}" >&2
-                echo "       Try re-cloning the repo or copying from Limine’s release." >&2
-                exit 1
-            fi
-        done
-        ;;
-    multiboot|multiboot1|multiboot2|mb|mb1|mb2|stivale|stivale1|stivale2|uefi|uefi32|uefi64|efi|efi32|efi64|bios)
-        echo "Unsupported protocol '$originalProtocol'"
-        exit 1
-        ;;
-    *)
-        echo "Unknown protocol '$originalProtocol'"
-        exit 1
-        ;;
-esac
-
-# ===================================================================================================================
-# Validating Tools
-
-if [[ -z "$CC" ]]; then
-    if command -v "clang" >/dev/null 2>&1; then
-        CC="clang"
-    elif command -v "gcc" >/dev/null 2>&1; then
-        CC="gcc"
-    else
-        echo "Error: Can't find compiler, please install any. Recommended compiler are clang or gcc." >&2
-        exit 1
-    fi
-fi
-
-if [[ -z "$LD" ]]; then
-    if command -v "lld" >/dev/null 2>&1; then
-        if command -v "ld.lld" >/dev/null 2>&1; then
-            LD="ld.lld"
-        elif command -v "ld64.lld" >/dev/null 2>&1; then
-            LD="ld64.lld"
-        else
-            echo "Error: Invalid LLD install. Can't find ld.lld or ld64.lld" >&2
-            exit 1
-        fi
-    elif command -v "ld" >/dev/null 2>&1; then
-        LD="ld"
-    else
-        echo "Error: Can't find linker, please install any. Recommended linker are LLVM lld or GNU ld." >&2
-        exit 1
-    fi
-fi
-
-if [[ -z "$XORRISO" ]]; then
-    if ! command -v "xorriso" >/dev/null 2>&1; then
-        echo "Error: Can't find xorriso. Please install xorriso." >&2
-        exit 1
-    else
-        XORRISO="xorriso"
-    fi
-fi
-
-# ===================================================================================================================
-# Finding files, setup compilation, and the compilation itself.
-
-FIND_RULES=(-not \( -path "$entry/arch/*" -and -not -path "$entry/arch/$arch/*" \))
-
-linkerScript="kernel/boot_protocol/$protocol/${arch}_linker.ld"
-EXTRA_FLAGS="-fno-stack-check -fno-stack-protector  -fno-lto -fno-PIC \
-             -ffunction-sections -fdata-sections -mno-red-zone -mcmodel=kernel"
-KERNEL_LDFLAGS="max-page-size=0x1000"
-
-if [ "$entry" == "kernel" ]; then
-    FIND_RULES+=(-and -not \( -path "$entry/boot_protocol/*" -and -not -path "$entry/boot_protocol/$protocol/*" \))
-else
-    linkerScript="$entry/${arch}_linker.ld"
-    EXTRA_FLAGS="-fstack-protector"
-    KERNEL_LDFLAGS=""
-fi
-
-mkdir -p "$binDir"
-mkdir -p "$tmpDir"
-
-maxJobs=${JOBS:-$(nproc)}
-compiledFilesCount=0
-cachedFilesCount=0
-archUppercase="${arch^^}"
-
-CFLAGS="" 
-CFLAGS="$CFLAGS -Wall -Wextra -Werror -std=c17 -O2"
-CFLAGS="$CFLAGS -nostdlib -nodefaultlibs"
-CFLAGS="$CFLAGS -ffreestanding -fno-builtin"
-CFLAGS="$CFLAGS -fno-exceptions -fno-rtti"
-CFLAGS="$CFLAGS -m$cpuBits -march=$archCanonical"
-CFLAGS="$CFLAGS -DBUILD_$archUppercase -DBUILD_${cpuBits}BITS"
-CFLAGS="$CFLAGS $ARCH_FLAGS $EXTRA_FLAGS $USER_FLAGS"
-CFLAGS="$CFLAGS -I$entry"
-
-if [ -d "$entry/lib" ]; then
-    CFLAGS="$CFLAGS -I$entry/lib"
-fi
-
-if [[ "$CC" == "clang" ]]; then
-    CFLAGS="$CFLAGS -target $archClangTarget-unknown-none-elf"
-fi
-
-LDFLAGS="-m $archTarget -nostdlib -static -z $KERNEL_LDFLAGS --gc-sections -T $linkerScript"
-
-# ===================================================================================================================
-# Parse shared.txt if it exist, much better than `#include "path/to/file.c` to share code.
-
-if [ -f "$entry/arch/$arch/shared.txt" ]; then
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        lineTrimmed="$(echo "$line" | sed 's/\r$//' | xargs)"
-        file="$lineTrimmed"
-
-        if [[ -z "$lineTrimmed" || "$lineTrimmed" == "" || "$lineTrimmed" =~ ^"#" ]]
-            then continue; fi
-
-        if [ ! -e "$entry/$file" ]; then
-            echo "Error: File '$file' listed in $entry/arch/$arch/shared.txt doesn't exist"
-            exit 1
-        elif [ ! -f "$entry/$file" ]; then
-            echo "Error: File '$file' listed in $entry/arch/$arch/shared.txt is not a file"
-            exit 1
-        fi
-
-        cFiles+=("$entry/$file")
-    done < "$entry/arch/$arch/shared.txt"
-fi
-
-# ===================================================================================================================
-# Actually no, the compilation starts just now.
-
-export binDir
-export tmpDir
-export CC
-export CFLAGS
-
-compileC () {
-    local file="$1"
-    local fileOut="$binDir/$file.o"
-    local fileJson="$tmpDir/$file.json"
-    
-    mkdir -p "$(dirname "$fileOut")"
-    mkdir -p "$(dirname "$tmpDir/$file")"
-
-    echo "[COMPILE] Compiling $file"
-    $CC $CFLAGS -c "$file" -o "$fileOut" -MJ "$fileJson"
-}
-
-processFiles () {
-    local findRules=("$@")   # everything else is the exclusion group
-
-    while IFS= read -r -d '' file; do
-        fileOut="$binDir/$file.o"
-        objFiles+=("$binDir/$file.o")
-
-        # Skip if object is newer than source
-        if [[ -f "$fileOut" && "$fileOut" -nt "$file" ]]; then
-            cachedFilesCount=$((cachedFilesCount + 1))
-            continue
-        fi
-
-        compileC "$file" &
-        tmpFiles+=("$tmpDir/$file.json")
-        taskPids+=($!)
-        compiledFilesCount=$((compiledFilesCount + 1))
-
-        # If we hit the job cap, wait for *any* to finish
-        if [ "$(jobs -rp | wc -l)" -ge "$maxJobs" ]; then
-            wait -n
-        fi
-    done < <(
-        find "$entry" -type f -name "*.c" "${findRules[@]}" -print0
-        printf '%s\0' "${cFiles[@]}"
-    )
-}
-
-processFiles "${FIND_RULES[@]}"
-
-for pid in "${taskPids[@]}"; do
-    wait "$pid" || {
-        echo "Error: Background process with PID $pid failed. Exiting."
-        exit 1
-    }
+while [ $# -gt 0 ]; do
+    case "$1" in
+        kernel) XENTRY="kernel" ;;
+        clean) rm -rf obj-tmp ;;
+        -T|-target) XTARGET="$2"; shift ;;
+        -B|-boot) XBOOT="${2//[[:space:]]/}"; shift ;;
+        -o|-output) XOUTPUT="${2//[[:space:]]/}"; shift ;;
+        -json) declare XGENJSON=VALUE ;;
+        -no-json) unset XGENJSON ;;
+        -j) XMAXJOB="$2"; shift ;;
+        -V|-verbose) XVERBOSE=VALUE ;;
+        -Vno|-no-verbose) unset XVERBOSE ;;
+        -add-cflags) CFLAGS+=($2); shift ;;
+        -set-triple) XTRIPLE="$2"; shift ;;
+        -h|--help)
+            echo 'Usage: build.sh [entrypoint] [arguments]'
+            echo ''
+            echo 'Arguments:'
+            echo '  -T, --target ARCH : Set the targeted architecture'
+            echo '  -B, -boot PROTOCOL: Set the boot protocol to use'
+            echo '  -o, --output FILE : Set the output file'
+            echo '  -j                : Set max job'
+            echo '  -json             : Generate a compile_commands.json for clangd usage'
+            echo '  -no-json          : Disable JSON generation after it was enabled'
+            echo '  -set-triple TRIPLE: Manually set the triple for cross-compilation'
+            echo '  -add-cflags FLAGS : Add flags to the compiler'
+            exit 0
+            ;;
+        *) echo "Unknown arg: $1" >&2; exit 1 ;;
+    esac
+    shift
 done
 
-echo "$compiledFilesCount files are compiled. Used $cachedFilesCount cached files."
+[ -z "$XENTRY" ] && XENTRY="kernel"
+MROOT="$(realpath "$XENTRY")"
+MROOTPARENT="${MROOT%"/$(basename "$MROOT")"}"
 
-# ===================================================================================================================
-# Merge JSON fragments
-createCompileCommands () {
-    local outJson="compile_commands.json"
-    local first=1
-    echo -n "[" > "$outJson"
-    for f in "${tmpFiles[@]}"; do
-        local entry=$(sed 's/,$//' "$f")
-        if [ $first -eq 0 ]; then
-            echo "," >> "$outJson"
-        else
-            echo "" >> "$outJson"
-        fi
-        echo -n "   $entry" >> "$outJson"
-        first=0
-    done
-    echo "" >> "$outJson"
-    echo -n "]" >> "$outJson"
+verbose() {
+    [ -v XVERBOSE ] && echo "$@"
 }
 
-createCompileCommands
-
-# ===================================================================================================================
-# Adding assembly support
-
-# while IFS= read -r -d '' file; do
-#     fileOut="$binDir/$file.o"
-#     objFiles+=("$binDir/$file.o")
-
-#     # Skip if object is newer than source
-#     if [[ -f "$fileOut" && "$fileOut" -nt "$file" ]]; then
-#         continue
-#     fi
-
-#     $AS $ASFLAGS
-#         tmpFiles+=("$tmpDir/$file.json")
-#         taskPids+=($!)
-#         compiledFilesCount=$((compiledFilesCount + 1))
-
-#         # If we hit the job cap, wait for *any* to finish
-#         if [ "$(jobs -rp | wc -l)" -ge "$maxJobs" ]; then
-#             wait -n
-#         fi
-#     done < <(
-#         find "$entry" \
-#         -type f -name "*.c" \
-#         "${findRules[@]}" \
-#         -print0
-#     )
-
-link () {
-    if [ "$compiledFilesCount" == "0" ] && [ -f "$outputPath.raw" ]; then
-        echo "[LINKING] Skipping linking, files are up to date."
-        return
+verboseCall() {
+    if [ -v XVERBOSE ]; then
+        $@
+    else
+        $@
     fi
-
-    mkdir -p "$buildDir"
-    echo "[LINKING] Linking files"
-    $LD $LDFLAGS "${objFiles[@]}" -o "$outputPath.raw"
 }
 
-link
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+# MAPPING: For cross-compilation
 
-buildLimine () {
-    mkdir -p "$isoRoot/boot"
-    mkdir -p "$isoRoot/boot/limine"
-    mkdir -p "$isoRoot/EFI/BOOT"
+declare -A MTRIPLEMAP=(
+    [x86]='i686-elf'
+    [x64]='x86_64-elf'
+    [arm]='arm-none-eabi'
+    [arm64]='aarch64-none-elf'
+    [riscv]='riscv32-unknown-elf'
+    [riscv64]='riscv64-unknown-elf'
+    [loong64]='loongarch64-unknown-elf'
+)
 
-    cp "$outputPath.raw" "$isoRoot/boot/${arch}_aureal"
-    cp "$outputPath.raw" "$isoRoot/boot/aureal"
+declare -A MLLDMAP=(
+    [x86]='elf_i386'
+    [x64]='elf_x86_64'
+    [arm]='armelf'
+    [arm64]='aarch64elf'
+    [riscv]='elf32lriscv'
+    [riscv64]='elf64lriscv'
+    [loong64]='loongarch64'
+)
 
-    if [ "$compiledFilesCount" == "0" ] && [ -f "$outputPath.iso" ]; then
-        echo "[ISO BUILDING] Skipping ISO building, files are up to date."
-        return
-    fi
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+# ALIASING: So that shit don't get more shitty
 
-    echo "[XORRISO] Building Limine ISO"
-    $XORRISO -as mkisofs -R -r -J -b boot/limine/limine-bios-cd.bin \
-        -no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus \
-        -apm-block-size 2048 --efi-boot boot/limine/limine-uefi-cd.bin \
-        -efi-boot-part --efi-boot-image --protective-msdos-label \
-        "$isoRoot" -o "$outputPath.iso"
+pmaparch() {
+    local arch="${1//[[:space:]]/}"
+    arch="${arch,,}"
+    arch="${arch//-/_}"
     
-    echo "[BIOS INSTALL] Building Limine ISO"
-    $LIMINE bios-install "$outputPath.iso"
+    case "$1" in
+        x86_64|x64|amd64|ia32e) echo "x64" ;;
+        x86|i386|i486|i586|i686|ia32) echo "x86" ;;
+        arm64|aarch64|armv8|armv9) echo "arm64" ;;
+        arm|arm32|armv7|armv7l|armv8l) echo "arm" ;;
+        riscv64) echo "riscv64" ;;
+        risv) echo "riscv" ;;
+        loong|loongarch|larch) echo "loong64" ;;
+        *) echo "Error (pmaparch): unknown arch target: $XTARGET" >&2; exit 1 ;;
+    esac
 }
 
-if [ "$protocol" == "limine" ]; then buildLimine; fi
+MHCPU="$(uname -m)"
 
-echo "TO TEST:"
-echo "qemu-system-$archClangTarget -cdrom $outputPath.iso"
+# Get host if target is host
+if [ "$XTARGET" = 'host' ]; then
+    PHOST= 
+    XTARGET="$MHCPU"
+fi
+
+MHCPU="$(pmaparch "$MHCPU")"
+XTARGET="$(pmaparch "$XTARGET")"
+
+case "$XTARGET" in
+    x64) MARCH='x86_64'; MX86= ;;
+    x86) MARCH='x86'; MX86= ;;
+    arm64|arm|riscv64|riscv|loong64) MARCH="$XTARGET" ;;
+esac
+
+if [ -z "$XOUTPUT" ]; then XOUTPUT="$MROOTPARENT/build/aurealos-$XTARGET.iso"; fi
+XOUTPUTRAW="${XOUTPUT%iso}raw"
+
+if [ "$(echo "$XTARGET" | grep '64')" != "" ]; then M64= ; MBITS=64
+else M32= ; MBITS=32; fi
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+# EXPORTED_UTILITIES: Utilities for actual builder
+
+declare -A MPIDS=()
+declare -a MSRCS=()
+
+MCOMPILEDCOUNT=0
+MCACHEDCOUNT=0
+
+MCC="${CC:-}"
+declare -a MCCFLAGS
+
+MLD="${LD:-}"
+declare -a MLDFLAGS
+
+MMKISO="${MKISO:-}"
+
+MDIRARCH="$MROOT/arch"
+MDIRBOOT="$MROOT/boot"
+
+mconfig() {
+    local target="$XTRIPLE"
+    local arch="$MARCH"
+    local archDash="${arch//_/-}"
+    local archUppercase="${XTARGET^^}"
+    local archFlags=
+    local root="$(basename "$MROOT")"
+
+    case "$XTARGET" in
+        x86|x64) archFlags='-mno-80387 -mno-mmx -mno-sse -mno-sse2' ;;
+        arm|arm64) archFlags='-mfpu=none -mfloat-abi=soft' ;;
+    esac
+
+    local stash="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+    MCFLAGS+=(-Wall -Wextra -Werror '-std=c17' -O2)
+    MCFLAGS+=(-nostdlib -nodefaultlibs)
+    MCFLAGS+=(-ffreestanding -fno-builtin)
+    MCFLAGS+=(-fno-exceptions -fno-rtti)
+    
+    MCFLAGS+=("-m$MBITS" "-march=$archDash")
+    MCFLAGS+=("-DBUILD_$archUppercase" "-DBUILD_${MBITS}BITS" "-DBUILD_STASH=\"$stash\"")
+    MCFLAGS+=($archFlags "${CFLAGS[@]}")
+    MCFLAGS+=(-I "$root/include/common" -I "$root/include/boot" -I "$root/include/arch")
+
+    if [ "$MCC" = 'clang' ]; then
+        if [ -v MX86 ]; then target="${target%elf}unknown-none-elf"; fi 
+        MCFLAGS+=(-target "$target")
+    fi
+
+    MLDFLAGS+=(-nostdlib -static --gc-sections)
+}
+
+mcompile() {
+    local file="$1"
+    local srcDir="$2"
+    local objDir="$3"
+    local jsonDir="$4"
+    if [[ -v XGENJSON ]]; then
+        local -a jsonFlags=(-MJ "$jsonDir/$file.json")
+        mkdir -p "$jsonDir"
+    else local -a jsonFlags=(); fi
+
+    mkdir -p "$objDir"
+    echo "Compiling ${srcDir#"$MROOTPARENT/"}/$file"
+    $MCC "${MCFLAGS[@]}" -c "$srcDir/$file" -o "$objDir/$file.o" "${jsonFlags[@]}"
+}
+
+mprocess() {
+    local path="$1"
+    local validator="$2"
+    local localPath="${path##"$MROOTPARENT/"}"
+
+    if [ -d "$path" ]; then
+        # It is not a file
+        for f in "$path"/*; do
+            f="$(basename "$f")"
+            if ! $validator "$path/$f"; then mprocess "$path/$f" "$validator"; fi
+        done
+    elif [[ "$path" == *.c ]]; then
+        local file="$(basename "$localPath")"
+        local srcDir="$(dirname "$localPath")"
+        local objDir="$MROOTPARENT/obj-tmp/$srcDir"
+        local jsonDir="$MROOTPARENT/json-tmp/$srcDir"
+        srcDir="$MROOTPARENT/$srcDir"
+
+        POBJS+=("$objDir/$file.o")
+
+        # Skip if object is newer than source
+        if [[ -f "$objDir/$file.o" && "$objDir/$file.o" -nt "$srcDir/$file" ]]; then
+            MCACHEDCOUNT=$((MCACHEDCOUNT + 1))
+            return
+        fi
+
+        mcompile "$file" "$srcDir" "$objDir" "$jsonDir" &
+        local pid=$!
+        local len="${#MSRCS[@]}"
+        MPIDS[$pid]=$((len - 1))
+        MSRCS+=("$localPath")
+        MCOMPILEDCOUNT=$((MCOMPILEDCOUNT + 1))
+
+        # If we hit the job cap, wait for *any* to finish
+        if [ "$(jobs -rp | wc -l)" -ge "$XMAXJOB" ]; then
+            for pid in "${!MPIDS[@]}"; do
+                wait "$pid" || {
+                    echo "Error: Failed to compile ${MSRCS[$MPIDS[$pid]]}"
+                    kill "${MPIDS[@]}" 2>/dev/null
+                    exit 1
+                }
+            done
+
+            MPIDS=()
+        fi
+    fi
+}
+
+mlink() {
+    # A little post-compilation clean up
+    for pid in "${!MPIDS[@]}"; do
+        wait "$pid" || {
+            local index="${MPIDS[$pid]}"
+            echo "Error: Failed to compile ${MSRCS[$index]}"
+            kill "${MPIDS[@]}" 2>/dev/null
+            exit 1
+        }
+    done
+
+    echo "$MCOMPILEDCOUNT files are compiled. Used $MCACHEDCOUNT cached files."
+    mjson
+
+    # Actual linking
+    if [ "$MCOMPILEDCOUNT" == "0" ] && [ -f "$XOUTPUTRAW" ]; then
+        echo "Skipping linking, files are up to date."
+        return
+    fi
+
+    mkdir -p "$(dirname "$XOUTPUTRAW")"
+    $MLD "${MLDFLAGS[@]}" "${POBJS[@]}" -o "$XOUTPUTRAW"
+}
+
+mjson() {
+    if [[ -v XGENJSON ]]; then
+        echo "JDON"
+        local PJSONOUT="compile_commands.json"
+        local PJSONDIR="$MROOTPARENT/json-tmp"
+        local content
+        
+        echo -n "[" > "$PJSONOUT"
+        for file in "${MSRCS[@]}"; do
+            echo "JSON FILE: $file"
+            file="$PJSONDIR/$file.json"
+            content="$(cat "$file")"
+            PJSONENTRY=${content%','}
+            if [[ -v PJSONFIRST ]]; then
+                echo "," >> "$PJSONOUT"
+            else
+                PJSONFIRST=
+                echo '' >> "$PJSONOUT"
+            fi
+            echo -n "   $PJSONENTRY" >> "$PJSONOUT"
+        done
+        echo "" >> "$PJSONOUT"
+        echo -n "]" >> "$PJSONOUT"
+    fi
+}
+
+export CFLAGS XBOOT XENTRY XMAXJOB XOUTPUT XOUTPUTRAW XTARGET XTRIPLE XVERBOSE
+export MCC MCFLAGS MLD MLDFLAGS MPIDS MSRCS MMKISO MSUPPMKISOFS MSUPPXORRISO MROOT MDIRARCH MDIRBOOT MX86
+export mtarget mconfig mcompile mprocess mlink
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+# COMPAT_TEST
+
+if [ ! -v XTRIPLE ]; then
+    XTRIPLE="${MTRIPLEMAP[$XTARGET]}"
+fi
+
+if [ -z "$MMKISO" ]; then
+    if command -v xorriso > /dev/null 2>&1; then
+        MMKISO='xorriso -as mkisofs'
+        MSUPPXORRISO=
+    elif command -v mkisofs > /dev/null 2>&1; then
+        MSUPPMKISOFS=
+    elif command -v genisoimage > /dev/null 2>&1; then
+        MSUPPMKISOFS=
+    else
+        echo 'Error (mkiso): missing iso generator, none were found: xorriso, mkisofs, or genisoimage. Failed to create ISO image' >&2
+        exit 1
+    fi
+fi
+
+if [ -z "$MCC" ]; then
+    if command -v clang > /dev/null 2>&1; then
+        MCC='clang'
+    elif [ ! -z XTRIPLE ]; then
+        MCC="$XTRIPLE-gcc"
+        if ! command -v "$MCC" > /dev/null 2>&1; then
+            echo "Error (cc): missing gcc cross-compiler: \`$MCC\`. Unable to compile C file" >&2
+            exit 1
+        fi
+    else
+        echo 'Error (cc): missing compiler, none were found: clang, prefixed gcc. Unable to compile C file' >&2
+        exit 1
+    fi
+fi
+
+if [ -z "$MLD" ]; then
+    if command -v lld > /dev/null 2>&1; then
+        if command -v ld.lld > /dev/null 2>&1; then
+            MLD="ld.lld"
+        else
+            echo "Error (ld): you somehow have lld but not the ld.lld variants which is what needed..." >&2
+            exit 1
+        fi
+    elif [ ! -z XTRIPLE ]; then
+        MLD="$XTRIPLE-ld"
+        if ! command -v "$MLD" > /dev/null 2>&1; then
+            echo "Error (ld): missing ld cross-linker: \`$MLD\`. Unable to compile link the files" >&2
+            exit 1
+        fi
+    else
+        echo 'Error (ld): missing linker, none were found: ld.lld, prefixed ld. Unable to compile link the files' >&2
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+# MAIN: Calls the actual builder
+
+mkdir -p obj-tmp
+
+case "$XENTRY" in
+    kernel)
+        MCFLAGS+=('-mcmodel=kernel' -fno-pic -fno-pie)
+        MLDFLAGS+=(-m "${MLLDMAP[$XTARGET]}" -z 'max-page-size=0x1000')
+        case "$XBOOT" in
+            limine) RLIMINE= ; . ./kernel/build-variants/build-limine.sh ;;
+            multiboot2|stivale2|grub2|uefi|bios) echo "Boot target '$XBOOT' is known but is not yet supported"; exit 1 ;;
+            *) echo "Unknown boot target '$XBOOT'" >&2; exit 1 ;;
+        esac
+esac
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+# JSON GEN: MERGE
+
+if [[ -v RLIMINE ]]; then build_limine; fi
+
+echo "DONE! To execute using QEMU:"
+echo "    qemu-system-${MARCH} -cdrom '${XOUTPUT#"$MROOTPARENT/"}' -serial stdio -icount shift=3,align=off,sleep=on"

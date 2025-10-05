@@ -1,6 +1,9 @@
 .clangd
-bin
-tmp
 build
 compile_commands.json
 iso_root
+trash
+obj-tmp
+json-tmp
+*.c.h
+legacy

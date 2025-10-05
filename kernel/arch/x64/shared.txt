@@ -1,4 +1,0 @@
-# Files that are shared with x86 architecture
-
-arch/x86/arch_main.c
-arch/x86/serial.c
